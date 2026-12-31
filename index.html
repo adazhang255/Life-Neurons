@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Neuron life</title>
+<meta name="claude:search" content="A cellular automaton inspired by brain neurons, a relative of the Game of Life. Six overlapping coloured clusters fire in pulsing bursts. Drag from one cluster to another to reinforce connections, so bursts travel along the trail; tap to set off a burst, erase or clear trails. Adding #original shows the plain version with waves. Glowing dots on dark wine.">
+<style>
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;overflow:hidden;color-scheme:dark;background:#210b18;color:#ffeaf0;font:16px/1.45 Figtree,system-ui,sans-serif}
+canvas{position:fixed;inset:0;width:100%;height:100%;touch-action:none;cursor:crosshair}
+footer{position:fixed;left:0;right:0;bottom:0;display:flex;flex-wrap:wrap;gap:10px 20px;align-items:center;justify-content:space-between;padding:12px 16px;background:#210b18}
+p{margin:0;flex:1 1 260px}
+button{min-height:44px;padding:0 18px;border:0;border-radius:22px;background:#ffeaf0;color:#210b18;font:inherit;font-weight:600;cursor:pointer}
+#groups{display:flex;gap:6px}
+[hidden]{display:none!important}
+#groups button{width:44px;padding:0;border:3px solid var(--c);background:none;color:#ffeaf0}
+#groups [aria-pressed=true]{background:var(--c);color:#210b18}
+#tools{display:flex;flex-wrap:wrap;gap:6px}
+#erase[aria-pressed=true]{background:#ff5c8d}
+button:focus-visible{outline:3px solid #ff5c8d;outline-offset:3px}
+</style></head><body>
+<canvas id="c" aria-label="A grid of neurons firing in bursts. Drag between clusters to reinforce connections."></canvas>
+<footer>
+<p id="about"></p>
+<div id="groups" role="group" aria-label="Switch each cluster's own pulse on or off"></div>
+<div id="tools"><button id="erase" aria-pressed="false">Erase</button><button id="clear">Clear trails</button><button id="pause">Pause</button><button id="restart">Restart</button></div>
+</footer>
+<script>
+{
+// ---- the automaton ----
+// 0 = resting, 1 = firing, 2 and up = recovering
+// The rule: a resting neuron fires when THRESHOLD of the neighbours it hears are firing.
+//   original (groups = 0): it hears all 8 neighbours
+//   clusters (groups > 0): it hears neighbours in its own cluster, plus reinforced connections
+const THRESHOLD = 2, SPARK = 0.00001;
+const SPIKES = 3, GAP = 12, PERIOD = 80;   // a burst is 3 spikes, 12 steps apart, then quiet
+const DELAY = 9;   // a trail's end waits this long, so its neurons have recovered
+
+function makeBrain(w, h, groups = 0) {
+  const n = w * h, b = {
+    w, h, time: 0,
+    cells: Uint8Array.from({ length: n }, () => !groups && Math.random() < 0.3 ? 1 + Math.random() * 6 | 0 : 0),
+    // each neuron has its own recovery time
+    rest: Uint8Array.from({ length: n }, () => 5 + Math.random() * 3 | 0),
+    group: new Uint8Array(n), centres: [], pulse: [],
+    trail: Array(n).fill(null),   // direction of a reinforced connection, [dx, dy]
+    ends: [],                     // where trails stop: a signal arriving here sets off a burst
+  };
+  if (groups) {
+    // centres sit on a loose 2-row (or 2-column) layout, nudged at random
+    const long = Math.ceil(groups / 2), cols = w > h ? long : 2, rows = w > h ? 2 : long;
+    const nudge = () => .5 + (Math.random() - .5) * .3;
+    for (let m = 0; m < groups; m++) {
+      b.centres.push([(m % cols + nudge()) * w / cols | 0, ((m / cols | 0) + nudge()) * h / rows | 0]);
+      b.pulse.push(null);
+    }
+    // the nearer a centre, the likelier a neuron joins it, so clusters blend into each other
+    const spread = w * h / groups * .1;
+    for (let i = 0; i < n; i++) {
+      const x = i % w, y = i / w | 0;
+      const pull = b.centres.map(([X, Y]) => Math.exp(-((x - X) ** 2 + (y - Y) ** 2) / spread));
+      let pick = Math.random() * pull.reduce((a, v) => a + v), m = 0;
+      while (m < groups - 1 && (pick -= pull[m]) > 0) m++;
+      b.group[i] = m;
+    }
+  }
+  b.hears = Array.from({ length: n }, (_, i) => wire(b, i));
+  return b;
+}
+function around({ w, h }, i) {
+  const x = i % w, y = i / w | 0;
+  const l = (x + w - 1) % w, r = (x + 1) % w, u = (y + h - 1) % h * w, d = (y + 1) % h * w, c = y * w;
+  return [u + l, u + x, u + r, c + l, c + r, d + l, d + x, d + r];
+}
+// which neighbours can neuron i hear? A reinforced one is listed twice, so it counts double
+function wire(b, i) {
+  if (!b.centres.length) return around(b, i);
+  return around(b, i).flatMap(j => {
+    const dx = i % b.w - j % b.w, dy = (i / b.w | 0) - (j / b.w | 0), t = b.trail[i];
+    if (Math.abs(dx) > 1 || Math.abs(dy) > 1) return [];   // no wrapping round the edges
+    if (t && b.trail[j] && dx * t[0] + dy * t[1] > -.01) return [j, j];   // reinforced, going the way it was drawn
+    return b.group[i] === b.group[j] ? [j] : [];
+  });
+}
+function disc(b, x, y, radius) {
+  const out = [];
+  for (let Y = Math.max(0, y - radius); Y <= Math.min(b.h - 1, y + radius); Y++)
+    for (let X = Math.max(0, x - radius); X <= Math.min(b.w - 1, x + radius); X++)
+      if ((X - x) ** 2 + (Y - y) ** 2 <= radius * radius + 1) out.push(Y * b.w + X);
+  return out;
+}
+// reinforce (or erase) the connections along a line of neurons
+function reinforce(b, x0, y0, x1, y1, erase = false) {
+  const dx = x1 - x0, dy = y1 - y0, steps = Math.max(Math.abs(dx), Math.abs(dy)), long = Math.hypot(dx, dy);
+  if (!steps) return;
+  const changed = new Set();
+  for (let s = 0; s <= steps; s++)
+    for (const i of disc(b, Math.round(x0 + dx * s / steps), Math.round(y0 + dy * s / steps), 2)) {
+      b.trail[i] = erase ? null : [dx / long, dy / long];
+      changed.add(i);
+    }
+  for (const i of [...changed]) for (const j of around(b, i)) changed.add(j);
+  for (const i of changed) b.hears[i] = wire(b, i);
+  b.ends = b.ends.filter(e => b.trail[e.at]);
+}
+// the end remembers a neuron 3 steps back, to tell a signal coming down the trail from other waves
+function endTrail(b, x, y) {
+  const at = y * b.w + x, [dx, dy] = b.trail[at], big = Math.max(Math.abs(dx), Math.abs(dy));
+  b.ends.push({ at, back: Math.round(y - 3 * dy / big) * b.w + Math.round(x - 3 * dx / big), since: null });
+}
+function fire(b, x, y) { for (const i of disc(b, x, y, 2)) if (!b.cells[i]) b.cells[i] = 1; }
+function spike(b, phase, x, y) {
+  if (phase >= 0 && phase < SPIKES * GAP && phase % GAP === 0) fire(b, x, y);
+}
+function step(b) {
+  const old = b.cells;
+  b.cells = old.map((s, i) => {
+    if (s) return s > b.rest[i] ? 0 : s + 1;
+    let firing = 0;
+    for (const j of b.hears[i]) if (old[j] === 1) firing++;
+    return firing >= THRESHOLD ? 1 : 0;
+  });
+  for (const e of b.ends) {
+    const arrived = old[e.at] === 1 && old[e.back] >= 3 && old[e.back] <= 6;
+    if (e.since === null && arrived) e.since = b.time + DELAY;
+    if (e.since === null) continue;
+    spike(b, b.time - e.since, e.at % b.w, e.at / b.w | 0);
+    if (b.time - e.since > SPIKES * GAP) e.since = null;
+  }
+  // clusters that are switched on burst from their centre; pulse[m] is when it was switched on
+  b.pulse.forEach((since, m) => {
+    if (since === null) return;
+    spike(b, (b.time - since) % (PERIOD + m * 6), ...b.centres[m]);
+  });
+  b.time++;
+  // original only: now and then a small cluster fires by itself
+  if (!b.centres.length) for (let i = 0; i < old.length; i++)
+    if (Math.random() < SPARK) for (const j of around(b, i)) b.cells[j] = 1;
+}
+// ---- end automaton ----
+
+const $ = id => document.getElementById(id), canvas = $('c'), g = canvas.getContext('2d'), SIZE = 9;
+const colours = ['#4b1f35', '#fff4f6', '#ff5c8d', '#d63f73', '#a93260', '#84294e', '#6b2543', '#5a213b', '#50203a'];
+const radii = [1.5, 3.8, 3.3, 2.9, 2.5, 2.2, 1.9, 1.7, 1.5];
+const tints = ['#ff5c8d', '#4cc3e0', '#f0b83c', '#63cf86', '#a98bff', '#ff8f5a'];
+const original = () => location.hash === '#original';
+let brain, before, erasing = false, px = SIZE, py = SIZE, running = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+const atX = v => (v + .5) * px, atY = v => (v + .5) * py;
+
+function dots(colour, r, alpha, test) {
+  g.fillStyle = colour; g.globalAlpha = alpha; g.beginPath();
+  brain.cells.forEach((s, i) => {
+    if (!test(s, i)) return;
+    const x = atX(i % brain.w), y = atY(i / brain.w | 0);
+    g.moveTo(x + r, y); g.arc(x, y, r, 0, 7);
+  });
+  g.fill(); g.globalAlpha = 1;
+}
+function draw() {
+  const { w, cells } = brain;
+  g.fillStyle = '#210b18'; g.fillRect(0, 0, innerWidth, innerHeight);
+  if (!original()) {
+    tints.forEach((tint, m) => {
+      dots(tint, 1.5, .4, (s, i) => !s && brain.group[i] === m);
+      dots(tint, 2.6, .55, (s, i) => s > 3 && brain.group[i] === m);
+      dots(tint, 3.4, .9, (s, i) => (s === 2 || s === 3) && brain.group[i] === m);
+    });
+    dots('#ffeaf0', 2, .75, (s, i) => s !== 1 && brain.trail[i]);   // reinforced neurons
+    dots('#ffffff', 4, 1, s => s === 1);
+    return;
+  }
+  // synapses: a line from each firing neuron back to those that set it off
+  g.strokeStyle = '#ff8fb0'; g.lineWidth = 1; g.beginPath();
+  cells.forEach((s, i) => {
+    if (s !== 1 || !before) return;
+    const x = i % w, y = i / w | 0;
+    for (const j of around(brain, i)) if (before[j] === 1) {
+      const X = j % w, Y = j / w | 0;
+      if (Math.abs(X - x) < 2 && Math.abs(Y - y) < 2) { g.moveTo(atX(x), atY(y)); g.lineTo(atX(X), atY(Y)); }
+    }
+  });
+  g.stroke();
+  colours.forEach((colour, state) => dots(colour, radii[state], 1, s => s === state));
+}
+function advance() { before = brain.cells; step(brain); draw(); }
+// clusters stay clear of the bottom bar
+function height() { return innerHeight - (original() ? 0 : document.querySelector('footer').offsetHeight); }
+function fit() {
+  const k = Math.min(devicePixelRatio || 1, 2);
+  canvas.width = innerWidth * k; canvas.height = innerHeight * k; g.setTransform(k, 0, 0, k, 0, 0);
+  if (brain && !original()) { px = innerWidth / brain.w; py = height() / brain.h; } else px = py = SIZE;
+}
+function restart() {
+  for (const id of ['groups', 'erase', 'clear']) $(id).hidden = original();
+  $('about').textContent = original()
+    ? 'A resting neuron fires when 2 or more neighbours fire, then needs a moment to recover. Drag to stimulate.'
+    : 'Drag from one cluster to another to reinforce the connection, and bursts will follow it. Tap to set off a burst. Numbers switch each cluster’s own pulse.';
+  brain = makeBrain(Math.ceil(innerWidth / SIZE), Math.ceil(height() / SIZE), original() ? 0 : tints.length);
+  before = null; fit();
+  if (!original()) {
+    brain.pulse[0] = 0;
+    reinforce(brain, ...brain.centres[0], ...brain.centres[1]);   // one trail to start with
+    endTrail(brain, ...brain.centres[1]);
+  }
+  buttons();
+  for (let i = 0; i < 40; i++) advance();
+}
+function buttons() {
+  $('pause').textContent = running ? 'Pause' : 'Play';
+  $('erase').setAttribute('aria-pressed', erasing);
+  [...$('groups').children].forEach((el, m) => el.setAttribute('aria-pressed', (brain.pulse[m] ?? null) !== null));
+}
+function toggle() { running = !running; buttons(); }
+function flip(m) { brain.pulse[m] = brain.pulse[m] === null ? brain.time : null; buttons(); }
+
+let last = null, moved = false;
+const cell = e => [Math.max(0, Math.min(brain.w - 1, e.clientX / px | 0)), Math.max(0, Math.min(brain.h - 1, e.clientY / py | 0))];
+function poke(e) {
+  const [x, y] = cell(e), i = y * brain.w + x;
+  for (const j of [i, ...around(brain, i)]) brain.cells[j] = 1;
+}
+canvas.addEventListener('pointerdown', e => {
+  last = cell(e); moved = false;
+  if (original()) { poke(e); draw(); }
+});
+addEventListener('pointermove', e => {
+  if (!last) return;
+  if (!e.buttons) { last = null; return; }
+  if (original()) poke(e);
+  else {
+    const now = cell(e);
+    if (Math.hypot(now[0] - last[0], now[1] - last[1]) < 3) return;   // long enough to have a direction
+    reinforce(brain, ...last, ...now, erasing);
+    last = now; moved = true;
+  }
+  draw();
+});
+addEventListener('pointerup', () => {
+  if (last && !original()) {
+    if (!moved) fire(brain, ...last);
+    else if (!erasing) endTrail(brain, ...last);
+    draw();
+  }
+  last = null;
+});
+addEventListener('pointercancel', () => { last = null; });
+$('groups').innerHTML = tints.map((c, m) => `<button id="group${m + 1}" style="--c:${c}" aria-label="Cluster ${m + 1} pulse" aria-pressed="false">${m + 1}</button>`).join('');
+[...$('groups').children].forEach((el, m) => el.addEventListener('click', () => flip(m)));
+$('erase').addEventListener('click', () => { erasing = !erasing; buttons(); });
+$('clear').addEventListener('click', () => {
+  brain.trail.fill(null); brain.ends = []; brain.hears = brain.hears.map((_, i) => wire(brain, i)); draw();
+});
+$('pause').addEventListener('click', toggle);
+$('restart').addEventListener('click', restart);
+addEventListener('keydown', e => {
+  if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === ' ' && e.target.tagName !== 'BUTTON') { e.preventDefault(); toggle(); }
+  if (!original() && e.key >= '1' && e.key <= String(tints.length)) flip(e.key - 1);
+  if (e.key.toLowerCase() === 'r') restart();
+});
+addEventListener('resize', () => { if (original()) restart(); else { fit(); draw(); } });
+addEventListener('hashchange', restart);
+restart();
+setInterval(() => { if (running && !document.hidden) advance(); }, 80);
+}
+</script></body></html>
